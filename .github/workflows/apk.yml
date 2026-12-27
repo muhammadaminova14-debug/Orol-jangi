@@ -1,0 +1,78 @@
+name: APK
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: 1. ZIP ochish
+        run: |
+          Z=$(ls *.zip 2>/dev/null | sort -V | tail -1)
+          if [ -n "$Z" ]; then echo "ZIP: $Z"; rm -rf build; unzip -o -q "$Z" -d build; cd build; fi
+          CFG=$(find . -name capacitor.config.json -not -path '*/node_modules/*' -not -path '*/android/*' | head -1)
+          if [ -z "$CFG" ]; then echo "::error::Loyiha topilmadi. ZIP faylni repoga yuklang."; exit 1; fi
+          echo "WORK=$(realpath "$(dirname "$CFG")")" >> "$GITHUB_ENV"
+      - name: 2. npm ci
+        run: cd "$WORK" && npm ci
+      - name: 3. Sintaksis
+        run: |
+          cd "$WORK"
+          for f in www/js/*.js tools/icon.js; do node --check "$f"; done
+          test -s www/lib/three.min.js
+      - name: 4. Avtomatik testlar
+        run: |
+          cd "$WORK"
+          pip install playwright==1.63.0
+          python -m playwright install --with-deps chromium
+          python -m py_compile tools/test.py
+          set -o pipefail
+          python tools/test.py 2>&1 | tee "$GITHUB_WORKSPACE/test.log"
+      - name: 5. Android loyiha va ikonka
+        run: |
+          cd "$WORK"
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+          node tools/icon.js
+          VER=$(node -p "require('./package.json').version")
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          sed -i 's/<activity/<activity android:screenOrientation="sensorLandscape"/' android/app/src/main/AndroidManifest.xml
+          sed -i "s/versionName \"[^\"]*\"/versionName \"$VER\"/; s/versionCode [0-9]*/versionCode $GITHUB_RUN_NUMBER/" android/app/build.gradle
+      - name: 6. APK yig'ish
+        run: |
+          cd "$WORK/android"
+          chmod +x gradlew
+          set -o pipefail
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/gradle.log"
+      - name: 7. APK tekshirish
+        run: |
+          APK="$WORK/android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK" || { echo "::error::APK yaratilmadi"; exit 1; }
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -1)
+          "$AAPT" dump badging "$APK" > badging.txt
+          grep "versionName='$VER'" badging.txt || { echo "::error::Versiya noto'g'ri"; exit 1; }
+          grep "application-label:'OROL JANGI'" badging.txt || { echo "::error::Ilova nomi noto'g'ri"; exit 1; }
+          unzip -l "$APK" > list.txt
+          for f in assets/public/js/game.js assets/public/js/gloo.js assets/public/js/hud.js assets/public/lib/three.min.js ic_launcher_foreground; do
+            grep -q "$f" list.txt || { echo "::error::APK ichida yo'q: $f"; exit 1; }
+          done
+          mkdir -p out && cp "$APK" "out/orol-jangi-$VER.apk"
+      - name: Xato tafsiloti
+        if: failure()
+        run: |
+          for f in test.log gradle.log; do
+            [ -f "$f" ] || continue
+            { echo "### $f"; echo '```'; grep -E 'FAIL|Error|error:|What went wrong' -A3 "$f" | head -60; tail -20 "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: { name: xato-loglari, path: "*.log", if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: orol-jangi-apk, path: "out/*.apk", if-no-files-found: error }
